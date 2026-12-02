@@ -54,6 +54,10 @@ class ReflectanceUnitRequired(ValueError):
     """光谱明确是比率，单位须由操作者根据原软件确认。"""
 
 
+class ReflectanceUnitConfirmationRequired(ValueError):
+    """原始反射率的数值范围与所用单位可能不符。"""
+
+
 @dataclass
 class LoadedSpectrum:
     data: pd.DataFrame
@@ -130,17 +134,22 @@ def _column(cell, check_unit=True):
 
 def _table(text):
     preamble = []
+    first_short_row = None
     lines = list(enumerate(text.splitlines(), 1))
     for offset, (number, raw) in enumerate(lines):
         line = raw.strip(" \r\n").lstrip("\ufeff")
         if not line.strip():
             continue
-        content = line.lstrip("#").strip()
+        content = line.lstrip("#").strip(" \r\n")
         delimiter = _delimiter(content)
         cells = _split(content, delimiter)
         if len(cells) >= 2 and any(_column(cell, check_unit=False) == "wavelength" for cell in cells):
             return cells, delimiter, lines[offset + 1:], preamble
-        if not line.startswith("#") and len(cells) >= 2 and NUMBER.fullmatch(cells[0]):
+        if not line.startswith("#") and cells and NUMBER.fullmatch(cells[0]):
+            if len(cells) == 1:
+                if first_short_row is None:
+                    first_short_row = number
+                continue
             if len(cells) != 2:
                 raise ValueError(f"第 {number} 行含多列数字，但没有可识别的列名。请提供含波长和信号列名的导出。")
             if any(VENDOR_HEADER.search(item) for item in preamble):
@@ -149,12 +158,22 @@ def _table(text):
                    and ":" not in item and "：" not in item and len(_split(item, _delimiter(item))) >= 2
                    for item in preamble):
                 raise ValueError("两列数据前有无法识别的表头。请标明波长与 R/T/A，或使用 UVPL 无表头文件。")
+            if first_short_row is not None:
+                raise ValueError(_two_column_error(first_short_row, 1))
             return None, delimiter, lines[offset:], preamble
         preamble.append(line)
+    if first_short_row is not None:
+        raise ValueError(_two_column_error(first_short_row, 1))
     raise ValueError("找不到含波长 (nm) 的表头或 UVPL 两列数字。")
 
 
-def _read_rows(lines, delimiter, columns):
+def _two_column_error(number, count):
+    if count == 1:
+        return f"第 {number} 行只有 1 列，缺少反射率。每行应有波长和反射率两列。"
+    return f"第 {number} 行读到 {count} 列。每行应有波长和反射率两列。"
+
+
+def _read_rows(lines, delimiter, columns, has_header):
     rows = []
     for number, raw in lines:
         line = raw.strip(" \r\n")
@@ -164,6 +183,8 @@ def _read_rows(lines, delimiter, columns):
         if len(cells) == len(columns) + 1 and not cells[-1]:
             cells.pop()
         if len(cells) != len(columns):
+            if not has_header:
+                raise ValueError(_two_column_error(number, len(cells)))
             raise ValueError(f"第 {number} 行列数与表头不符。")
         values = {}
         for key, cell in zip(columns, cells):
@@ -188,12 +209,28 @@ def _read_rows(lines, delimiter, columns):
     return pd.DataFrame(rows)
 
 
-def parse_spectrum(text: str, filename: str, ratio_unit: Optional[str] = None) -> LoadedSpectrum:
+def _reflectance_unit_notice(values, key, unit_in_header):
+    # 按原始 R 的最大正值提醒核对单位。这个界限只用于提示，不用于换算。
+    maximum = values.max()
+    if pd.isna(maximum) or maximum <= 0:
+        return ""
+    percent = key.endswith("%")
+    if (percent and maximum <= 1.5) or (not percent and maximum > 1.5):
+        unit = "百分数 (%)" if percent else "小数"
+        source = "文件列名标注" if unit_in_header else "当前选择"
+        return f"反射率最大值为 {maximum:.15g}，{source}为{unit}，数值范围可能与单位不符。"
+    return ""
+
+
+def parse_spectrum(
+    text: str, filename: str, ratio_unit: Optional[str] = None, *, confirm_reflectance_unit: bool = False,
+) -> LoadedSpectrum:
     header, delimiter, lines, preamble = _table(text)
     columns = [_column(cell) for cell in header] if header else ["wavelength", "reflectance?"]
     if header and header[-1] == "":
         header.pop()
         columns.pop()
+    r_unit_in_header = "reflectance" in columns or "reflectance%" in columns
     sample_key = "sample" if "sample" in columns else "counts"
     unknown = [cell for cell, key in zip(header or (), columns) if key is None]
     if not any(key in columns for key in (
@@ -213,7 +250,7 @@ def parse_spectrum(text: str, filename: str, ratio_unit: Optional[str] = None) -
     ):
         raise ValueError("文件含重复或同类信号列。请仅保留一个波长列及每种信号的一列。")
 
-    df = _read_rows(lines, delimiter, columns)
+    df = _read_rows(lines, delimiter, columns, has_header=bool(header))
     notices = [f"未使用无法识别的列：{'、'.join(unknown)}。"] if unknown else []
     duplicates = int(df["wavelength"].duplicated().sum())
     if duplicates:
@@ -225,6 +262,11 @@ def parse_spectrum(text: str, filename: str, ratio_unit: Optional[str] = None) -
               else "AvaSoft 兼容格式（软件未注明）" if has_counts else "UVPL（两列格式，软件未注明）" if not header
               else "软件未注明")
     r_key = next((key for key in ("reflectance%", "reflectance") if key in df), None)
+    r_unit_notice = _reflectance_unit_notice(df[r_key], r_key, r_unit_in_header) if r_key else ""
+    if r_unit_notice and not confirm_reflectance_unit:
+        raise ReflectanceUnitConfirmationRequired(
+            r_unit_notice + "请对照原软件核对。若选错单位，请改选；若列名有误，请更正副本后重新上传。"
+        )
     t_key = next((key for key in ("transmittance%", "transmittance") if key in df), None)
     a_source = "无"
     r_source = f"原始列 {header[columns.index(r_key)] if header else '第 2 列'}" if r_key else "无"
@@ -249,8 +291,11 @@ def parse_spectrum(text: str, filename: str, ratio_unit: Optional[str] = None) -
         df[TRANSMISSION_A] = transmittance_to_absorbance(df[t_key].to_numpy(), t_key.endswith("%"))
     for key, label in ((REFLECTION_A, "反射表观吸光度"), (TRANSMISSION_A, "透射吸光度")):
         if key in df and df[key].isna().any():
-            missing = int(df[key].isna().sum())
-            notices.append(f"{missing} 个波长的{label}无有效值，导出留空，选该谱计算时跳过。")
+            missing = df.loc[df[key].isna(), "wavelength"]
+            wavelengths = "、".join(f"{value:.15g}" for value in missing)
+            notices.append(
+                f"{len(missing)} 个波长的{label}无有效值（{wavelengths} nm），导出留空，选该谱计算时跳过。"
+            )
 
     primary = (REFLECTION_A if direct_a else next((key for key in columns if key in (
         "reflectance", "reflectance%", "transmittance", "transmittance%", TRANSMISSION_A, "kubelka_munk"
@@ -269,12 +314,14 @@ def parse_spectrum(text: str, filename: str, ratio_unit: Optional[str] = None) -
     }
     if preamble:
         metadata["源文件说明"] = "\n".join(preamble)
+    if r_unit_notice:
+        metadata["反射率单位核对"] = "操作者已确认采用该单位。" + r_unit_notice
     if notices:
         metadata["导入提示"] = " ".join(notices)
     return LoadedSpectrum(df, primary, metadata, tuple(notices))
 
 
-def load_spectrum_from_uploaded_file(file, ratio_unit=None) -> LoadedSpectrum:
+def load_spectrum_from_uploaded_file(file, ratio_unit=None, *, confirm_reflectance_unit=False) -> LoadedSpectrum:
     filename = Path(getattr(file, "name", "未命名文件")).name
     data = file.getvalue() if isinstance(file, io.BytesIO) else file.read()
-    return parse_spectrum(_decode(data), filename, ratio_unit)
+    return parse_spectrum(_decode(data), filename, ratio_unit, confirm_reflectance_unit=confirm_reflectance_unit)

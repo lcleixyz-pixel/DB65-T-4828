@@ -6,7 +6,9 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from utils.data_loader import A_FORMULA, LABELS, load_spectrum_from_uploaded_file
+from utils.data_loader import (
+    A_FORMULA, LABELS, ReflectanceUnitConfirmationRequired, load_spectrum_from_uploaded_file,
+)
 from utils.preprocessing import preprocess_spectrum, crop_spectrum
 from utils.derivative import add_derivatives_columns, detect_peaks
 from utils.export import export_to_excel, export_figure_png, export_figure_html
@@ -851,7 +853,16 @@ def main() -> None:
         return
 
     try:
-        spectrum = load_spectrum_from_uploaded_file(uploaded, ratio_unit)
+        try:
+            spectrum = load_spectrum_from_uploaded_file(uploaded, ratio_unit)
+        except ReflectanceUnitConfirmationRequired as error:
+            st.warning(str(error))
+            if not st.checkbox(
+                "已核对原软件，确认按此反射率单位继续",
+                key=f"confirm_reflectance_unit_{uploaded.file_id}_{ratio_unit}",
+            ):
+                return
+            spectrum = load_spectrum_from_uploaded_file(uploaded, ratio_unit, confirm_reflectance_unit=True)
     except ValueError as error:
         st.error(f"数据读取失败：{error}")
         return

@@ -8,7 +8,10 @@ from openpyxl import load_workbook
 from plotly.graph_objects import Figure
 
 from utils.conversion import REFLECTION_A, TRANSMISSION_A, reflectance_to_apparent_absorbance
-from utils.data_loader import ReflectanceUnitRequired, load_spectrum_from_uploaded_file, parse_spectrum
+from utils.data_loader import (
+    ReflectanceUnitConfirmationRequired, ReflectanceUnitRequired,
+    load_spectrum_from_uploaded_file, parse_spectrum,
+)
 from utils.export import export_figure_html, export_to_excel
 
 
@@ -49,6 +52,32 @@ class SpectrumImportTests(unittest.TestCase):
         with self.assertRaises(ReflectanceUnitRequired):
             parse_spectrum(source, "R.txt")
 
+    def test_suspicious_reflectance_unit_blocks_until_confirmed(self):
+        high = "\n".join(f"{400 + i} {80 - 10*i}" for i in range(6))
+        low = "\n".join(f"{400 + i} {0.8 - 0.1*i:g}" for i in range(6))
+        cases = [
+            (high, "fraction", "当前选择为小数"),
+            (low, "percent", r"当前选择为百分数"),
+            ("波长 (nm)\tR (小数)\n" + high.replace(" ", "\t"), "percent", "文件列名标注为小数"),
+            ("波长 (nm)\tR [%]\n" + low.replace(" ", "\t"), "fraction", "文件列名标注为百分数"),
+        ]
+        for source, unit, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ReflectanceUnitConfirmationRequired, reason):
+                    parse_spectrum(source, "unit.txt", unit)
+        self.assertAlmostEqual(parse_spectrum(high, "fixed.txt", "percent").data.loc[0, REFLECTION_A],
+                               -np.log10(0.8))
+        confirmed = parse_spectrum(low, "dark.txt", "percent", confirm_reflectance_unit=True)
+        self.assertEqual(confirmed.metadata["反射率单位"], "%")
+        self.assertIn("操作者已确认", confirmed.metadata["反射率单位核对"])
+        self.assertAlmostEqual(confirmed.data.loc[0, REFLECTION_A], -np.log10(0.008))
+
+    def test_headerless_missing_field_has_specific_line_message(self):
+        for text, line in [("400 20\n401 \n402 30", 2), ("400 \n401 20\n402 30", 1)]:
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(ValueError, f"第 {line} 行只有 1 列，缺少反射率"):
+                    parse_spectrum(text, "short.txt", "percent")
+
     def test_avasoft_uses_a_by_name_and_retains_original_r(self):
         loaded = load_fixture("avasoft-direct-a.txt")
         self.assertEqual(loaded.primary_type, REFLECTION_A)
@@ -67,6 +96,7 @@ class SpectrumImportTests(unittest.TestCase):
         self.assertTrue(np.isnan(loaded.data.loc[0, REFLECTION_A]))
         self.assertIn("复算反射率 (小数)", loaded.export_original())
         self.assertIn("2 个波长", loaded.notices[0])
+        self.assertIn("400、406 nm", loaded.notices[0])
 
     def test_transmission_header_keeps_actual_quantity(self):
         source = (FIXTURES / "avasoft-reflectance.txt").read_text().replace("Reflectance", "Transmittance")
@@ -109,6 +139,7 @@ class SpectrumImportTests(unittest.TestCase):
         self.assertNotEqual(info["来源文件名"].data_type, "f")
         self.assertIn("A=−log10(R)", info["换算公式与单位"].value)
         self.assertEqual(info["一阶导数"].value, "SG 窗口 7 点")
+        self.assertIn("406 nm", info["导入提示"].value)
         sheet = list(book["raw"].values)
         self.assertEqual(sheet[2][sheet[0].index("原始反射率 (%)")], 50)
         self.assertEqual(sheet[2][sheet[0].index("反射表观吸光度 (A，无量纲)")], 0.31)

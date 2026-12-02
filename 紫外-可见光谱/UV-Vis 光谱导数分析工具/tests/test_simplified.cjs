@@ -47,6 +47,33 @@ test("direct A wins with reordered columns and blank A stays blank", () => {
     assert.equal(item.rows[1].counts, 600);
     assert.equal(item.rows[6].reflection_absorbance, null);
     assert.match(item.notices[0], /Other settings/);
+    assert.match(item.notices[1], /406 nm/);
+});
+
+test("suspicious reflectance units block parsing until confirmed", () => {
+    const high = "400 80\n401 70\n402 60\n403 50\n404 40\n405 30";
+    const low = "400 0.8\n401 0.7\n402 0.6\n403 0.5\n404 0.4\n405 0.3";
+    for (const [source, unit, warning] of [
+        [high, "fraction", /当前选择为小数/],
+        [low, "percent", /当前选择为百分数/],
+        ["WaveLength\tR (小数)\n" + high.replaceAll(" ", "\t"), "percent", /文件列名标注为小数/],
+        ["WaveLength\tR [%]\n" + low.replaceAll(" ", "\t"), "fraction", /文件列名标注为百分数/],
+    ]) {
+        assert.throws(() => app.parseSpectrum(source, "unit.txt", unit), warning);
+    }
+    const corrected = app.parseSpectrum(high, "fixed.txt", "percent");
+    assert.ok(Math.abs(corrected.rows[0].reflection_absorbance + Math.log10(0.8)) < 1e-14);
+    const confirmed = app.parseSpectrum(low, "dark.txt", "percent", true);
+    assert.equal(confirmed.metadata["反射率单位"], "%");
+    assert.match(confirmed.metadata["反射率单位核对"], /操作者已确认/);
+    assert.ok(Math.abs(confirmed.rows[0].reflection_absorbance + Math.log10(0.008)) < 1e-14);
+});
+
+test("headerless missing reflectance reports the actual line", () => {
+    for (const [source, line] of [["400 20\n401 \n402 30", 2], ["400 \n401 20\n402 30", 1]]) {
+        assert.throws(() => app.parseSpectrum(source, "short.txt", "percent"),
+                      new RegExp("第 " + line + " 行只有 1 列，缺少反射率"));
+    }
 });
 
 test("counts-only export and explicit transmission use the right labels", () => {
@@ -83,6 +110,7 @@ test("CSV preserves separate columns, metadata, and unprocessed rows", () => {
     assert.match(csv, /"# 来源文件名","'=A,#\.sample\.txt"/);
     assert.match(csv, /"# 来源软件","AvaSoft"/);
     assert.match(csv, /"# 一阶导数","SG 窗口 21 点"/);
+    assert.match(csv, /"# 导入提示"[^\r\n]*406 nm/);
     assert.match(csv, /A=−log10\(R\)/);
     assert.match(csv, /"原始反射率 \(%\)".*"反射表观吸光度 \(A，无量纲\)"/);
     assert.match(csv, /^401,50,0.31,600,600,100,1100,0.31,0.3,0.2,0.1\r?$/m);
