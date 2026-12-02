@@ -2,6 +2,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [未发布]
+
+- UV-Vis 两版按列名导入 UVPL 双列和 AvaSoft ASCII，缺少比率单位时由操作者确认。
+- 反射表观吸光度（与 AvaSoft 吸光度模式同算法，A=−log10(R)）优先读取文件中的 A。数据导出保留原始反射率、A 与分析参数。
+
 ## [0.0.3] - 2026-06-01
 
 ### 新增

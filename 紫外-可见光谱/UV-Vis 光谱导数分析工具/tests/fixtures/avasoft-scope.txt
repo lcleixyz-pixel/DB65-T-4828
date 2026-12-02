@@ -1,0 +1,14 @@
+Synthetic AvaSoft Scope export
+Integration time [ms]: 100.000
+Averaging Nr. [scans]: 2
+Smoothing Nr. [pixels]: 3
+Data measured with spectrometer (name): SYNTHETIC
+Wavelength [nm];Sample [counts];Dark [counts];Reference [counts]
+400,00;105;100;1100
+401,00;600;100;1100
+402,00;1100;100;1100
+403,00;1350;100;1100
+404,00;300;100;1100
+405,00;800;100;1100
+406,00;100;100;1100
+407,00;900;100;1100
