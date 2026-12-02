@@ -96,9 +96,9 @@ def test_km_boundary_values():
     print(f"  ✅ 测试通过：边界值行为正确")
 
 
-def test_absorbance_roundtrip():
-    """测试吸光度转换的可逆性"""
-    print("\n[测试 4] 吸光度转换的往返一致性")
+def test_transmission_absorbance_roundtrip():
+    """测试透射吸光度转换的可逆性。反射表观吸光度见导入测试。"""
+    print("\n[测试 4] 透射吸光度转换的往返一致性")
     
     T_original = np.array([0.01, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0])
     
@@ -109,7 +109,7 @@ def test_absorbance_roundtrip():
     max_error = np.max(np.abs(T_original - T_recovered))
     
     print(f"  原始透射率: {T_original}")
-    print(f"  吸光度: {A}")
+    print(f"  透射吸光度: {A}")
     print(f"  恢复透射率: {T_recovered}")
     print(f"  最大误差: {max_error:.2e}")
     
@@ -179,7 +179,7 @@ def run_all_tests():
         test_derivative_sign_with_descending_wavelength,
         test_km_roundtrip,
         test_km_boundary_values,
-        test_absorbance_roundtrip,
+        test_transmission_absorbance_roundtrip,
         test_derivative_with_noise,
         test_km_physical_meaning,
     ]

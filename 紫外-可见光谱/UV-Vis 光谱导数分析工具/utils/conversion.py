@@ -1,51 +1,33 @@
-"""数据类型转换模块：支持透射率、吸光度、反射率及 Kubelka-Munk 转换"""
+"""反射表观吸光度（与 AvaSoft 吸光度模式同算法，A=−log10(R)）及光谱量转换。"""
 import numpy as np
 import pandas as pd
 
 
+REFLECTION_A = "reflection_absorbance"
+TRANSMISSION_A = "transmission_absorbance"
+
+
+def _ratio_to_log(ratio: np.ndarray, is_percent: bool) -> np.ndarray:
+    ratio = np.asarray(ratio, dtype=float) / (100.0 if is_percent else 1.0)
+    result = np.full(ratio.shape, np.nan)
+    valid = np.isfinite(ratio) & (ratio > 0)
+    result[valid] = -np.log10(ratio[valid])
+    return result
+
+
+def reflectance_to_apparent_absorbance(reflectance: np.ndarray, is_percent: bool = False) -> np.ndarray:
+    """反射率小数取负对数。R≤0 无有效 A，R>1 保留其负 A。"""
+    return _ratio_to_log(reflectance, is_percent)
+
+
 def transmittance_to_absorbance(transmittance: np.ndarray, is_percent: bool = False) -> np.ndarray:
-    """
-    透射率转吸光度（Beer-Lambert 定律）: A = -log₁₀(T)
-    
-    参数:
-    - transmittance: 透射率数据
-    - is_percent: 是否为百分比形式
-    
-    注意：
-    - 透射率必须在 (0, 1] 范围内
-    - T=1 对应 A=0（无吸收），T→0 对应 A→∞（完全吸收）
-    """
-    T = transmittance.copy()
-    if is_percent:
-        T = T / 100.0
-    
-    # 检查有效性
-    if np.any((T < -0.01) | (T > 1.05)):
-        import warnings
-        invalid_count = np.sum((T < -0.01) | (T > 1.05))
-        warnings.warn(
-            f"检测到 {invalid_count} 个无效透射率值（正常范围 0-1），已裁剪。",
-            UserWarning
-        )
-    
-    # 避免 log10(0) 的情况，设置下限
-    T = np.clip(T, 1e-10, 1.0)
-    
-    absorbance = -np.log10(T)
-    return absorbance
+    """用于明确标为透射的数据，透射吸光度 A=−log10(T)。"""
+    return _ratio_to_log(transmittance, is_percent)
 
 
 def absorbance_to_transmittance(absorbance: np.ndarray, as_percent: bool = False) -> np.ndarray:
-    """
-    吸光度转透射率: T = 10^(-A)
-    """
-    T = np.power(10, -absorbance)
-    T = np.clip(T, 0, 1)
-    
-    if as_percent:
-        T = T * 100.0
-    
-    return T
+    """透射吸光度逆换算，T=10^(−A)。"""
+    return np.power(10.0, -np.asarray(absorbance)) * (100.0 if as_percent else 1.0)
 
 
 def reflectance_to_kubelka_munk(reflectance: np.ndarray, is_percent: bool = False) -> np.ndarray:
@@ -121,62 +103,31 @@ def kubelka_munk_to_reflectance(km: np.ndarray, as_percent: bool = False) -> np.
     return R
 
 
-def convert_data_type(
-    df: pd.DataFrame,
-    from_type: str,
-    to_type: str,
-) -> pd.DataFrame:
-    """
-    转换数据类型
-    
-    参数:
-    - df: 包含 wavelength 和 intensity 列的 DataFrame
-    - from_type/to_type 支持:
-      - "transmittance", "transmittance%" (透射率)
-      - "reflectance", "reflectance%" (反射率，数学上等同于透射率处理)
-      - "absorbance" (吸光度)
-      - "kubelka_munk" (K-M 函数)
-    """
+def convert_data_type(df: pd.DataFrame, from_type: str, to_type: str) -> pd.DataFrame:
+    """转换同一光路下的光谱量，保留波长和附加列。"""
     if from_type == to_type:
         return df
-    
-    df_out = df.copy()
-    intensity = df["intensity"].to_numpy()
-    
-    # 1. 统一转为比率 (0-1) (即 T 或 R)
-    # 我们假设 T 和 R 在数学处理上是等价的（都是比率），只是物理意义不同
-    ratio = None
-    
-    if from_type in ["transmittance", "reflectance"]:
-        ratio = intensity
-    elif from_type in ["transmittance%", "reflectance%"]:
-        ratio = intensity / 100.0
-    elif from_type == "absorbance":
-        ratio = absorbance_to_transmittance(intensity, as_percent=False)
+    reflection = {"reflectance", "reflectance%", REFLECTION_A, "kubelka_munk"}
+    transmission = {"transmittance", "transmittance%", TRANSMISSION_A}
+    if not any({from_type, to_type} <= group for group in (reflection, transmission)):
+        raise ValueError("请选择同一测量光路下的转换类型。")
+
+    values = df["intensity"].to_numpy()
+    if from_type in (REFLECTION_A, TRANSMISSION_A):
+        with np.errstate(over="ignore"):
+            ratio = np.power(10.0, -values)
     elif from_type == "kubelka_munk":
-        ratio = kubelka_munk_to_reflectance(intensity, as_percent=False)
+        ratio = kubelka_munk_to_reflectance(values)
     else:
-        # 未知类型或默认情况，假设已经是比率或不进行预处理
-        # 如果是未知类型，可能导致后续转换错误，但尽力而为
-        ratio = intensity
+        ratio = values / (100.0 if from_type.endswith("%") else 1.0)
 
-    # 确保比率在合理范围 (0-1)
-    # 注意：某些原始数据可能因噪声略小于0或大于1，clip是必要的
-    ratio = np.clip(ratio, 1e-10, 1.0)
-
-    # 2. 转为目标类型
-    target_data = None
-    
-    if to_type in ["transmittance", "reflectance"]:
-        target_data = ratio
-    elif to_type in ["transmittance%", "reflectance%"]:
-        target_data = ratio * 100.0
-    elif to_type == "absorbance":
-        target_data = transmittance_to_absorbance(ratio, is_percent=False)
-    elif to_type == "kubelka_munk":
-        target_data = reflectance_to_kubelka_munk(ratio, is_percent=False)
+    if to_type == "kubelka_munk":
+        # 沿用旧转换流程给 K-M 输入留的正下限及上限。
+        converted = reflectance_to_kubelka_munk(np.clip(ratio, 1e-10, 1.0))
+    elif to_type == REFLECTION_A:
+        converted = reflectance_to_apparent_absorbance(ratio)
+    elif to_type == TRANSMISSION_A:
+        converted = transmittance_to_absorbance(ratio)
     else:
-        target_data = ratio
-
-    df_out["intensity"] = target_data
-    return df_out
+        converted = ratio * (100.0 if to_type.endswith("%") else 1.0)
+    return df.assign(intensity=np.where(np.isfinite(converted), converted, np.nan))

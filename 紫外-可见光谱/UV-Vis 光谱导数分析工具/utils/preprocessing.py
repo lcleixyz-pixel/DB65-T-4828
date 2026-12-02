@@ -119,7 +119,7 @@ def baseline_correction(
     
     注意：
     - 对于透射率/反射率数据，基线校正可能产生负值，破坏物理意义
-    - 建议先将透射率转换为吸光度后再进行基线校正
+    - 如需先进行对数换算，反射谱使用反射表观吸光度，透射谱使用透射吸光度
     """
     if len(intensity) < 5:
         baseline = np.zeros_like(intensity)
@@ -135,7 +135,7 @@ def baseline_correction(
             neg_count = np.sum(corrected < 0)
             warnings.warn(
                 f"基线校正后产生 {neg_count} 个负值，已裁剪为 1e-10。"
-                "建议：对透射率/反射率数据，先转换为吸光度再做基线校正。",
+                "如需先进行对数换算，反射谱使用反射表观吸光度，透射谱使用透射吸光度。",
                 UserWarning
             )
             corrected = np.maximum(corrected, 1e-10)

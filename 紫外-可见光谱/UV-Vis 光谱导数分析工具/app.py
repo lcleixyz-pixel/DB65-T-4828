@@ -6,11 +6,11 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from utils.data_loader import load_spectrum_from_uploaded_file
+from utils.data_loader import A_FORMULA, LABELS, load_spectrum_from_uploaded_file
 from utils.preprocessing import preprocess_spectrum, crop_spectrum
 from utils.derivative import add_derivatives_columns, detect_peaks
 from utils.export import export_to_excel, export_figure_png, export_figure_html
-from utils.conversion import convert_data_type
+from utils.conversion import REFLECTION_A, TRANSMISSION_A, convert_data_type
 from utils.config_manager import ConfigManager, DEFAULT_CONFIG
 
 # 和田玉皮色鉴别参考线预设（一阶导数关键峰位）
@@ -34,8 +34,6 @@ def init_session_state() -> None:
         st.session_state["pending_mark"] = {"x": 0.0, "y": 0.0}
     if "reference_lines" not in st.session_state:
         st.session_state["reference_lines"] = []
-    if "data_conversion" not in st.session_state:
-        st.session_state["data_conversion"] = None  # 存储转换类型 (from_type, to_type)
     
     # 初始化算法参数（如果尚未存在）
     for key, val in DEFAULT_CONFIG.items():
@@ -288,7 +286,7 @@ def build_merged_figure(
             mode="lines", name="二阶导数", 
             line=dict(color="#ef4444", width=2)
         ))
-        ylabel_display = "标准化强度 [0-1]"
+        ylabel_display = f"{ylabel}及其导数（各自标准化 0–1）"
     else:
         # 原始值显示（可能不在同一量级）
         fig.add_trace(go.Scatter(
@@ -518,6 +516,31 @@ def build_single_subplot(
     return fig
 
 
+def processing_settings(wavelength, smooth_window, smooth_poly, deriv_window,
+                        deriv_window_2nd, deriv_poly, enable_baseline, baseline_lam, baseline_p):
+    """记录现有算法对短谱自动缩窗后的生效值。"""
+    count = len(wavelength)
+    max_window = count if count % 2 else count - 1
+
+    def describe(name, window, order):
+        effective = min(window + (window % 2 == 0), max_window)
+        return f"{name} SG，窗口 {effective} 点，多项式 {min(order, effective - 1)} 阶"
+
+    baseline = "ALS 关闭"
+    if enable_baseline:
+        iterations = 5 if count > 5000 else 10
+        baseline = f"ALS，λ={baseline_lam:g}，p={baseline_p:g}，最多 {iterations} 次，容差 1e−6，负值裁为 1e−10"
+
+    return {
+        "分析波长范围": f"{wavelength.min():g}–{wavelength.max():g} nm，共 {count} 点",
+        "平滑": describe("平滑", smooth_window, smooth_poly),
+        "一阶导数": describe("一阶导数", deriv_window, deriv_poly),
+        "二阶导数": describe("二阶导数", deriv_window_2nd, deriv_poly),
+        "导数口径": f"预处理谱求导，平均间隔 {np.diff(wavelength).mean():.8g} nm，边界 interp",
+        "ALS 基线校正": baseline,
+    }
+
+
 def main() -> None:
     init_session_state()
     
@@ -591,6 +614,17 @@ def main() -> None:
             """)
         
         uploaded = st.file_uploader("上传数据文件", type=["txt", "csv"])
+        ratio_unit = None
+        if uploaded:
+            ratio_unit = st.selectbox(
+                "文件未写单位时，R 或 T 使用",
+                ["percent", "fraction"],
+                index=None,
+                placeholder="请核对原软件",
+                format_func=lambda unit: {"percent": "百分数 (%)", "fraction": "小数"}[unit],
+                key=f"ratio_unit_{uploaded.file_id}",
+                help="列名已经写明单位时，以文件为准。无表头两列按 UVPL 波长、R 读入。",
+            )
         
         st.divider()
         
@@ -780,12 +814,11 @@ def main() -> None:
 
     if "last_uploaded_file" not in st.session_state:
         st.session_state["last_uploaded_file"] = None
-    if uploaded and uploaded.name != st.session_state["last_uploaded_file"]:
-        st.session_state["data_conversion"] = None
+    if uploaded and uploaded.file_id != st.session_state["last_uploaded_file"]:
         st.session_state["marks"] = []
         st.session_state["reference_lines"] = []
         st.session_state["crop_range"] = None
-        st.session_state["last_uploaded_file"] = uploaded.name
+        st.session_state["last_uploaded_file"] = uploaded.file_id
     
     # 初始化变量以避免未定义错误
     # 这些变量将在下方根据 view_mode 动态更新
@@ -796,6 +829,7 @@ def main() -> None:
 
     baseline_p = 0.01
 
+    st.caption(f"反射表观吸光度（{A_FORMULA}）。A 列和计数复算适用于反射光路。")
     if not uploaded:
         st.info("👋 欢迎使用新疆中和鉴珠宝玉石质量检测研究所专业光谱分析工具！")
         st.markdown("""
@@ -817,61 +851,51 @@ def main() -> None:
         return
 
     try:
-        df_raw, intensity_desc = load_spectrum_from_uploaded_file(uploaded)
-    except Exception as e:
-        st.error(f"数据读取失败: {e}")
+        spectrum = load_spectrum_from_uploaded_file(uploaded, ratio_unit)
+    except ValueError as error:
+        st.error(f"数据读取失败：{error}")
         return
 
-    # 数据类型识别与转换
-    type_map = {
-        "transmittance(0-1)": "透射率(0-1)",
-        "transmittance(%)": "透射率(%)",
-        "absorbance": "吸光度",
-        "reflectance(0-1)": "反射率(0-1)",
-        "reflectance(%)": "反射率(%)",
-        "kubelka_munk": "Kubelka-Munk",
-        "unknown": "未知",
-        "mixed": "混合",
-    }
-    
-    # 检查是否有待应用的转换
-    if st.session_state["data_conversion"]:
-        from_type, to_type = st.session_state["data_conversion"]
-        try:
-            df_raw = convert_data_type(df_raw, from_type, to_type)
-            current_type_desc = type_map.get(to_type, to_type)
-            # 根据转换后的类型确定纵坐标标签
-            if to_type == "absorbance":
-                ylabel = "吸光度 (A)"
-            elif to_type == "transmittance":
-                ylabel = "透射率 (T)"
-            elif to_type == "transmittance%":
-                ylabel = "透射率 (%)"
-            elif to_type == "kubelka_munk":
-                ylabel = "Kubelka-Munk F(R)"
-            elif to_type == "reflectance":
-                ylabel = "反射率 (R)"
-            elif to_type == "reflectance%":
-                ylabel = "反射率 (%)"
-            else:
-                ylabel = "强度"
-        except Exception as e:
-            st.error(f"数据转换失败: {e}")
-            current_type_desc = type_map.get(intensity_desc, intensity_desc)
-            ylabel = "强度"
+    for notice in spectrum.notices:
+        st.warning(notice)
+    st.text(
+        f"{uploaded.name} | {spectrum.metadata['来源软件']} | "
+        f"反射表观吸光度来源：{spectrum.metadata['反射表观吸光度来源']}"
+    )
+
+    available = spectrum.analysis_types
+    options = available.copy()
+    if any(key in available for key in ("reflectance", "reflectance%", REFLECTION_A, "kubelka_munk")):
+        # 若文件已有 R 或 A，该列的缺测不能从别的列偷偷补算。
+        options += [key for key in ("reflectance", "reflectance%", "kubelka_munk")
+                    if key not in spectrum.data]
+    if any(key in available for key in ("transmittance", "transmittance%", TRANSMISSION_A)):
+        options += [key for key in ("transmittance", "transmittance%") if key not in spectrum.data]
+    analysis_type = st.selectbox(
+        "分析谱", options, format_func=LABELS.__getitem__,
+        key=f"analysis_type_{uploaded.file_id}_{ratio_unit}",
+        help="图表、平滑、导数和峰谷均使用选中的分析谱。导出另存文件中的原始反射率及 A。",
+    )
+    if analysis_type in available:
+        df_raw = spectrum.analysis_frame(analysis_type)
+        analysis_source = "沿用导入或按公式准备的列"
     else:
-        current_type_desc = type_map.get(intensity_desc, intensity_desc)
-        # 根据原始类型确定纵坐标标签
-        if intensity_desc == "absorbance":
-            ylabel = "吸光度 (A)"
-        elif "transmittance" in intensity_desc and "%" in intensity_desc:
-            ylabel = "透射率 (%)"
-        elif "transmittance" in intensity_desc:
-            ylabel = "透射率 (T)"
-        else:
-            ylabel = "强度"
-    
-    st.caption(f"📂 **{uploaded.name}** | {len(df_raw)} 点 | λ {df_raw['wavelength'].min():.0f}–{df_raw['wavelength'].max():.0f} nm | 类型: {current_type_desc}")
+        source_types = {
+            "reflectance": ("reflectance%", REFLECTION_A, "kubelka_munk"),
+            "reflectance%": ("reflectance", REFLECTION_A, "kubelka_munk"),
+            "kubelka_munk": ("reflectance", "reflectance%", REFLECTION_A),
+            "transmittance": ("transmittance%", TRANSMISSION_A),
+            "transmittance%": ("transmittance", TRANSMISSION_A),
+        }
+        source_type = next(key for key in source_types[analysis_type] if key in available)
+        df_raw = convert_data_type(spectrum.analysis_frame(source_type), source_type, analysis_type).dropna()
+        analysis_source = f"由 {LABELS[source_type]} 转为 {LABELS[analysis_type]}"
+
+    ylabel = LABELS[analysis_type]
+    if len(df_raw) < 5:
+        st.error("所选分析谱的有效点少于 5 个。")
+        return
+    st.caption(f"{len(df_raw)} 点 | λ {df_raw['wavelength'].min():.0f}–{df_raw['wavelength'].max():.0f} nm")
 
     with st.expander("✂️ 波长范围截取", expanded=False):
         min_wl_val = float(df_raw['wavelength'].min())
@@ -911,51 +935,20 @@ def main() -> None:
                 st.info(f"✅ 当前显示范围: {c_min} - {c_max} nm (原始: {min_wl_val:.0f} - {max_wl_val:.0f} nm)")
                 df_raw = crop_spectrum(df_raw, c_min, c_max)
 
-    with st.expander("🔄 数据类型转换 (透射/反射/KM)", expanded=False):
-        c1, c2, c3 = st.columns([2, 2, 1])
-        
-        type_options = [
-            "transmittance", "transmittance%", "absorbance", 
-            "reflectance", "reflectance%", "kubelka_munk"
-        ]
-        
-        type_labels = {
-            "transmittance": "透射率(0-1)", 
-            "transmittance%": "透射率(%)", 
-            "absorbance": "吸光度",
-            "reflectance": "反射率(0-1)",
-            "reflectance%": "反射率(%)",
-            "kubelka_munk": "Kubelka-Munk"
-        }
+    if len(df_raw) < 5:
+        st.error("截取范围内的有效点少于 5 个。请扩大波长范围。")
+        return
 
-        with c1:
-            current_type = st.selectbox(
-                "当前类型",
-                type_options,
-                index=0 if "transmittance" in intensity_desc else 2,
-                format_func=lambda x: type_labels.get(x, x),
-                key="current_type"
-            )
-        with c2:
-            target_type = st.selectbox(
-                "转换为",
-                type_options,
-                index=5,  # 默认为 Kubelka-Munk
-                format_func=lambda x: type_labels.get(x, x),
-                key="target_type"
-            )
-        with c3:
-            st.write("") # Spacer
-            st.write("") 
-            if current_type != target_type:
-                if st.button("执行转换", use_container_width=True):
-                    st.session_state["data_conversion"] = (current_type, target_type)
-                    st.rerun()
-            else:
-                if st.session_state["data_conversion"]:
-                    if st.button("恢复原始", use_container_width=True):
-                        st.session_state["data_conversion"] = None
-                        st.rerun()
+    settings = processing_settings(
+        df_raw["wavelength"], smooth_window, smooth_poly, deriv_window, deriv_window_2nd,
+        deriv_poly, enable_baseline, 10**baseline_lam, baseline_p,
+    )
+    st.caption(" | ".join(settings[key] for key in ("平滑", "一阶导数", "二阶导数", "ALS 基线校正", "导数口径")))
+    export_metadata = {
+        **spectrum.metadata,
+        "分析谱": f"{ylabel}，{analysis_source}",
+        **settings,
+    }
 
     # 预处理
     try:
@@ -992,6 +985,7 @@ def main() -> None:
 
     # 峰值检测
     auto_peaks: List[Dict] = []
+    export_metadata["自动峰谷检测"] = "关闭"
     if enable_peak:
         wl = df_all["wavelength"].to_numpy()
         source_map = {
@@ -1003,16 +997,15 @@ def main() -> None:
         sig = df_all[col_name].to_numpy()
         
         if peak_mode == "自动":
-            if st.session_state["data_conversion"]:
-                _, to_type = st.session_state["data_conversion"]
-                resolved_mode = "peak" if to_type in ["absorbance", "kubelka_munk"] else "valley"
-            else:
-                resolved_mode = "peak" if intensity_desc == "absorbance" else "valley" if ("transmittance" in intensity_desc or "reflectance" in intensity_desc) else "peak"
+            resolved_mode = "peak" if analysis_type in (REFLECTION_A, TRANSMISSION_A, "kubelka_munk") else "valley"
         else:
             resolved_mode = "peak" if peak_mode == "峰" else "valley"
-        
+
         mode_label = "峰" if resolved_mode == "peak" else "谷"
-        
+        export_metadata["自动峰谷检测"] = (
+            f"{peak_source}，{mode_label}，相对显著性 {peak_prom:g}，最小间距 {peak_distance} 点"
+        )
+
         # 自适应 prominence：将相对阈值转换为绝对阈值
         if peak_prom > 0:
             sig_range = np.ptp(sig)  # peak-to-peak 范围
@@ -1134,14 +1127,22 @@ def main() -> None:
         
     # --- 导出逻辑 (放在最后生成数据) ---
     with export_container:
-        data_frames = {
-            "raw": df_raw,
-            "preprocessed": df_prep,
-            "with_derivatives": df_all,
+        column_labels = {
+            "wavelength": LABELS["wavelength"],
+            "intensity": ylabel,
+            "smooth": f"平滑 {ylabel}",
+            "baseline": f"基线 {ylabel}",
+            "corrected": f"预处理 {ylabel}",
+            "corrected_1st": f"一阶导数 {ylabel}/nm",
+            "corrected_2nd": f"二阶导数 {ylabel}/nm²",
         }
-        excel_bytes = export_to_excel(data_frames, marks=st.session_state["marks"])
-        png_bytes = export_figure_png(display_fig)
-        html_bytes = export_figure_html(display_fig)
+        data_frames = {
+            "raw": spectrum.export_original(),
+            "preprocessed": df_prep.rename(columns=column_labels),
+            "with_derivatives": df_all.rename(columns=column_labels),
+        }
+        excel_bytes = export_to_excel(data_frames, marks=st.session_state["marks"], metadata=export_metadata)
+        html_bytes = export_figure_html(display_fig, metadata=export_metadata)
         
         st.download_button(
             "📊 下载 Excel 数据",
@@ -1152,13 +1153,18 @@ def main() -> None:
         )
         col_d1, col_d2 = st.columns(2)
         with col_d1:
-            st.download_button(
-                "🖼️ 下载 PNG",
-                data=png_bytes,
-                file_name=uploaded.name.rsplit(".", 1)[0] + "_spectra.png",
-                mime="image/png",
-                use_container_width=True,
-            )
+            try:
+                png_bytes = export_figure_png(display_fig, metadata=export_metadata)
+            except (ValueError, RuntimeError) as error:
+                st.caption(f"PNG 暂不可用：{error}")
+            else:
+                st.download_button(
+                    "🖼️ 下载 PNG",
+                    data=png_bytes,
+                    file_name=uploaded.name.rsplit(".", 1)[0] + "_spectra.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
         with col_d2:
             st.download_button(
                 "📄 下载 HTML",

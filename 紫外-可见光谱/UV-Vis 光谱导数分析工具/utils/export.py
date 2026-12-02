@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+from html import escape
 import io
 from typing import Dict, List
 
 import pandas as pd
 from plotly.graph_objs import Figure
 
+from .data_loader import A_FORMULA
+
 
 def export_to_excel(
     data_frames: Dict[str, pd.DataFrame],
     marks: List[dict] | None = None,
+    metadata: Dict[str, str] | None = None,
 ) -> bytes:
     """
     将多个DataFrame和标记信息写入单个Excel文件。
@@ -18,7 +22,9 @@ def export_to_excel(
     marks: [{'wavelength': float, 'y': float, 'note': str, 'source': str}, ...]
     """
     output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+    with pd.ExcelWriter(
+        output, engine="xlsxwriter", engine_kwargs={"options": {"strings_to_formulas": False}}
+    ) as writer:
         workbook = writer.book
         
         # 创建品牌信息封面页
@@ -67,16 +73,23 @@ def export_to_excel(
         info_sheet.write(row, 0, "分析工具：", header_format)
         info_sheet.write(row, 1, "UV-Vis 光谱导数分析工具 v1.0", content_format)
         row += 2
-        
+        for field, value in (metadata or {}).items():
+            info_sheet.write_string(row, 0, field, header_format)
+            info_sheet.write_string(row, 1, str(value), content_format)
+            if len(str(value)) > 35:
+                info_sheet.set_row(row, min(250, 18 * (2 + len(str(value)) // 35)))
+            row += 1
+        row += 1
+
         info_sheet.write(row, 0, "数据说明：", header_format)
         row += 1
         info_sheet.write(row, 1, "本文件包含紫外-可见光谱的原始数据、预处理数据、导数数据及标记信息。", content_format)
         row += 1
         info_sheet.write(row, 1, "各工作表说明：", content_format)
         row += 1
-        info_sheet.write(row, 1, "• raw - 原始光谱数据", content_format)
+        info_sheet.write(row, 1, "• raw - 未裁剪的输入和换算列", content_format)
         row += 1
-        info_sheet.write(row, 1, "• preprocessed - 平滑和基线校正后的数据", content_format)
+        info_sheet.write(row, 1, "• preprocessed - 分析谱、平滑和基线校正后的数据", content_format)
         row += 1
         info_sheet.write(row, 1, "• with_derivatives - 包含一阶、二阶导数的完整数据", content_format)
         row += 1
@@ -96,15 +109,31 @@ def export_to_excel(
     return output.read()
 
 
-def export_figure_png(fig: Figure, width: int = 1600, height: int = 1200) -> bytes:
+def export_figure_png(
+    fig: Figure, width: int = 1600, height: int = 1200, metadata: Dict[str, str] | None = None,
+) -> bytes:
     """
     使用kaleido将Plotly图导出为PNG字节流。
     """
+    if metadata:
+        fig = Figure(fig)
+        keys = (
+            "来源文件名", "来源软件", "反射表观吸光度来源", "反射率单位", "分析谱",
+            "平滑", "一阶导数", "二阶导数", "导数口径", "ALS 基线校正",
+        )
+        details = [f"{key}　{metadata[key]}" for key in keys if key in metadata]
+        details.append(f"{A_FORMULA}，R 为小数，A 无量纲")
+        lines = [escape("　|　".join(details[start:start + 2])) for start in range(0, len(details), 2)]
+        fig.add_annotation(
+            x=0, y=1, xref="paper", yref="paper", xanchor="left", yanchor="bottom", yshift=38,
+            text="<br>".join(lines), showarrow=False, align="left", font={"size": 13},
+        )
+        fig.update_layout(margin_t=max(fig.layout.margin.t or 0, 165))
     img_bytes = fig.to_image(format="png", width=width, height=height, scale=2)
     return img_bytes
 
 
-def export_figure_html(fig: Figure) -> bytes:
+def export_figure_html(fig: Figure, metadata: Dict[str, str] | None = None) -> bytes:
     """
     导出交互式HTML报告（单个图形），包含所有图层和注释，并添加机构品牌信息。
     """
@@ -170,8 +199,13 @@ def export_figure_html(fig: Figure) -> bytes:
     </div>
     """
     
-    # 插入自定义内容
-    html_str = html_str.replace('<body>', '<body>' + custom_header)
+    details = ""
+    if metadata:
+        details = "<dl>" + "".join(
+            f"<dt><strong>{escape(field)}</strong></dt><dd>{escape(str(value))}</dd>"
+            for field, value in metadata.items()
+        ) + "</dl>"
+    html_str = html_str.replace('<body>', '<body>' + custom_header + details)
     html_str = html_str.replace('</body>', custom_footer + '</body>')
     
     return html_str.encode("utf-8")
